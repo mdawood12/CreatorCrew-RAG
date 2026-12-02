@@ -133,6 +133,14 @@ def _render_pack(pack, template_name, topic_text, key_prefix):
         st.markdown(f"**{pack['title']}**")
     if pack.get("hook"):
         st.markdown(f"**Hook:** {pack['hook']}")
+    if pack.get("hook_options"):
+        st.markdown("**Hook options:**")
+        for opt in pack["hook_options"]:
+            _mark = (" ✅ chosen" if opt.get("hook") == pack.get("hook")
+                     else "")
+            _angle = f" — {opt['angle']}" if opt.get("angle") else ""
+            st.markdown(f"- {opt.get('hook', '')}{_angle} "
+                        f"(score {opt.get('score', 0)}/100){_mark}")
     _total = int(float(pack.get("total_duration_sec") or 0))
     st.caption(f"Total duration: ~{_total // 60}:{_total % 60:02d} "
                f"({_total}s)")
@@ -379,6 +387,36 @@ with tab_studio:
             st.write("")  # align the button with the input box
             studio_gen_pack_clicked = st.button(
                 "🎬 Generate topic pack", key="studio_mp_gen_pack_btn")
+        hook_opts_key = (f"{studio_tpl_name}|"
+                         f"{(studio_topic or '').strip().lower()}")
+        if st.button("🎯 Pehle 3 hook options dekho",
+                     key="studio_mp_hook_opts_btn"):
+            clean = (studio_topic or "").strip()
+            if not clean:
+                st.error("Pehle topic likho.")
+            else:
+                try:
+                    with st.spinner("3 hook options ban rahe hain…"):
+                        _opts = generators.generate_hook_options(
+                            master_prompt.load(studio_tpl_name), clean)
+                    st.session_state["studio_hook_options"] = {
+                        "key": hook_opts_key, "options": _opts}
+                except Exception as e:
+                    friendly_error(e)
+        chosen_hook, chosen_options = None, None
+        _stored = st.session_state.get("studio_hook_options")
+        if (_stored and _stored.get("key") == hook_opts_key
+                and _stored.get("options")):
+            _opts = _stored["options"]
+            _pick = st.radio(
+                "Apna hook chuno — phir neeche Generate dabao:",
+                range(len(_opts)),
+                format_func=lambda i: (
+                    f"{_opts[i]['hook']} "
+                    f"(score {_opts[i]['score']}/100)"),
+                key="studio_hook_pick")
+            chosen_hook = _opts[_pick]["hook"]
+            chosen_options = _opts
         if studio_gen_pack_clicked:
             clean_topic = (studio_topic or "").strip()
             if not clean_topic:
@@ -396,7 +434,9 @@ with tab_studio:
                                     "pack ban raha hai…"):
                         pack = generators.generate_topic_pack(
                             master_prompt.load(studio_tpl_name),
-                            clean_topic)
+                            clean_topic,
+                            hook=chosen_hook,
+                            hook_options=chosen_options)
                     master_prompt.save_topic_result(topic_row.id, pack)
                     st.success(
                         f"🎬 Pack tayyar — “{clean_topic}” ke neeche "
@@ -436,13 +476,26 @@ with tab_transform:
                 st.markdown("**Core ideas used:**")
                 for idea in res.source_ideas:
                     st.markdown(f"- {idea}")
+                if res.sources:
+                    st.markdown("**Sources used:**")
+                    for src in res.sources:
+                        st.markdown(f"- {src}")
                 if res.beats:
                     st.markdown("**Scene beats — production prompts:**")
+                    st.caption("Grounding = a word-coverage heuristic: "
+                               "how much of a beat's wording traces "
+                               "back to the source. 🔴 low means the "
+                               "beat adds material not worded in the "
+                               "source — check it before publishing.")
                     for i, beat in enumerate(res.beats, start=1):
                         start = int(beat.start_sec)
                         st.markdown(f"**Beat {i} · "
                                     f"{start // 60}:{start % 60:02d}**")
                         st.markdown(beat.narration)
+                        _icon = {"high": "🟢", "medium": "🟡",
+                                 "low": "🔴"}.get(beat.confidence, "")
+                        st.caption(f"Grounding in source: {_icon} "
+                                   f"{beat.confidence}")
                         st.code(beat.visual_prompt)
                         if beat.on_screen_text:
                             st.markdown("On-screen text: "

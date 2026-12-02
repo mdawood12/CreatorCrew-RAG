@@ -47,6 +47,43 @@ def _extract_json(raw: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+_STOPWORDS = frozenset({
+    "that", "this", "with", "from", "they", "them", "then", "than",
+    "have", "been", "were", "will", "would", "there", "their",
+    "about", "which", "when", "what", "your", "yours", "into",
+    "over", "under", "every", "after", "before", "because", "while",
+})
+
+
+def _content_words(text: str) -> set[str]:
+    """Distinct content words (length > 3, minus common stopwords)."""
+    return {w for w in re.findall(r"[a-z0-9']+", (text or "").lower())
+            if len(w) > 3 and w not in _STOPWORDS}
+
+
+def _confidence_for(narration: str, source_words: set[str]) -> str:
+    """Grounding flag for one beat: the share of the beat's content
+    words that also appear in the source text. high ≥ 60%, medium
+    ≥ 35%, else low. This is a word-coverage HEURISTIC for human
+    review — low means the beat adds material not worded in the
+    source (the writer's own commentary or an invention), never that
+    the beat is automatically wrong."""
+    words = _content_words(narration)
+    if not words or not source_words:
+        return "low"
+    coverage = len(words & source_words) / len(words)
+    if coverage >= 0.6:
+        return "high"
+    if coverage >= 0.35:
+        return "medium"
+    return "low"
+
+
+def beat_confidence(narration: str, source_text: str) -> str:
+    """Public wrapper: one beat's grounding flag against a source."""
+    return _confidence_for(narration, _content_words(source_text))
+
+
 def _parse_beats(raw_beats) -> list[ScriptBeat]:
     """Defensively build ScriptBeat entries from raw LLM JSON.
 
@@ -79,15 +116,23 @@ def transform_link(url: str) -> TransformResult:
     if config.get_llm() is None:
         raise RuntimeError("No API key configured (demo mode). "
                            "Add GOOGLE_API_KEYS to .env to use the Transformer.")
-    source_text, _kind = extract_source(url)
+    source_text, kind = extract_source(url)
     source_excerpt = source_text[:12000]
 
     hooks = tools.retrieve("viral hook structure retention", k=3,
                            doc_type="viral_transcript")
-    hooks_ctx, _ = tools.format_context(hooks)
+    hooks_ctx, hook_cites = tools.format_context(hooks)
     policy = tools.retrieve("copyright reused content original commentary",
                             k=3, doc_type="platform_policy")
-    policy_ctx, _ = tools.format_context(policy)
+    policy_ctx, policy_cites = tools.format_context(policy)
+    # The source list: everything this result was actually built
+    # from — the link itself plus every knowledge-base source the
+    # retrieval consulted, in order, deduplicated.
+    sources = [f"Source ({kind}): {url}"]
+    for cite in hook_cites + policy_cites:
+        entry = f"Knowledge base: {cite}"
+        if entry not in sources:
+            sources.append(entry)
 
     prompt = (
         "You are a content transformer. From the SOURCE below, extract the "
@@ -165,6 +210,12 @@ def transform_link(url: str) -> TransformResult:
         logger.warning("Transformer overlap %.2f%% still above limit "
                        "%.0f%% after rewrite — flagging for human review",
                        overlap, OVERLAP_LIMIT)
+    # Per-beat grounding flags against the source, computed on the
+    # FINAL beats (after any rewrite), for the human reviewer.
+    source_words = _content_words(source_text)
+    beats = [b.model_copy(update={
+        "confidence": _confidence_for(b.narration, source_words)})
+        for b in beats]
     result = TransformResult(
         source_url=url,
         source_ideas=ideas,
@@ -173,7 +224,8 @@ def transform_link(url: str) -> TransformResult:
         overlap_pct=overlap,
         needs_review=needs_review,
         beats=beats,
-        cta=cta)
+        cta=cta,
+        sources=sources)
     memory.save_output("transform", url, "youtube+facebook",
                        result.model_dump(),
                        {"originality_overlap_pct": overlap})

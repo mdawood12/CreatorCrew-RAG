@@ -259,7 +259,10 @@ def test_format_production_pack_contents(rig):
     assert "Paws & Plates — Restaurant Cats" in md
     assert "giant pancake day" in md
     assert PACK_BEATS[0]["visual_prompt"] in md
-    assert "Beat 1 · 0:00–0:05" in md
+    # Duration lock (2026-12-01): the two 5s beats are rescaled to
+    # total the Reel 60s target exactly — 30s each.
+    assert "Beat 1 · 0:00–0:30" in md
+    assert "Beat 2 · 0:30–1:00" in md
     assert "The giant pancake" in md          # on-screen text
     assert "light playful music, low" in md   # music cue
     assert "## CTA" in md and "LIKE • SHARE • FOLLOW" in md

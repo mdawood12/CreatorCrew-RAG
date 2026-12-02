@@ -12,7 +12,9 @@ ONLY viral-transcript chunks.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -204,14 +206,88 @@ def _whisper_segments(model, src: str) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Speed: Whisper model reuse + on-disk transcript cache [audit 6.7b]
+#
+# Two avoidable costs made the splitter feel slow: the Whisper model
+# was rebuilt from scratch on EVERY transcription, and every "Detect
+# scenes" click re-ran the whole transcript chain for the same input.
+# The model is now loaded once per size and reused (the same pattern
+# editing/captions.py already uses), and successful transcripts are
+# cached on disk — a repeat request for the same unchanged file or
+# the same URL returns instantly. A local file's cache key carries
+# its size + mtime, so editing or replacing the file re-transcribes
+# automatically. Cache failures never break transcription: any read
+# or write problem simply falls through to the live chain.
+# ---------------------------------------------------------------------------
+_WHISPER_MODELS: dict[str, object] = {}
+
+
+def _get_whisper_model(model_name: str | None = None):
+    """Load the faster-whisper model for a size ONCE, then reuse it.
+    The cache key includes the WhisperModel class itself, so a
+    different class (a test double, a library upgrade) never gets
+    served a stale model built by another one."""
+    from faster_whisper import WhisperModel
+    name = model_name or config.WHISPER_MODEL
+    key = (name, WhisperModel)
+    if key not in _WHISPER_MODELS:
+        _WHISPER_MODELS[key] = WhisperModel(name, device="cpu",
+                                            compute_type="int8")
+    return _WHISPER_MODELS[key]
+
+
+def _transcript_cache_dir() -> Path:
+    override = os.environ.get("TRANSCRIPT_CACHE_DIR")
+    if override:
+        return Path(override)
+    return config.BASE_DIR / "data" / "transcript_cache"
+
+
+def _transcript_cache_key(url_or_file: str,
+                          whisper_model: str | None) -> str:
+    p = Path(url_or_file)
+    if not url_or_file.startswith("http") and p.exists():
+        st = p.stat()
+        ident = f"file:{p.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+    else:
+        ident = f"src:{url_or_file}"
+    raw = f"{ident}|model:{whisper_model or config.WHISPER_MODEL}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _transcript_cache_read(key: str) -> dict | None:
+    try:
+        path = _transcript_cache_dir() / f"{key}.json"
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (isinstance(data, dict) and data.get("text")
+                and isinstance(data.get("segments"), list)):
+            return data
+    except Exception as e:
+        logger.warning("transcript cache read failed (%s); ignoring", e)
+    return None
+
+
+def _transcript_cache_write(key: str, result: dict) -> None:
+    try:
+        folder = _transcript_cache_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{key}.json").write_text(
+            json.dumps(result), encoding="utf-8")
+    except Exception as e:
+        logger.warning("transcript cache write failed (%s); ignoring", e)
+
+
 def transcript_via_whisper(url_or_file: str,
                            model_name: str | None = None) -> list[dict] | None:
     """Last resort: download audio (yt-dlp) or read the local file, then
     transcribe locally with faster-whisper — free, no captions needed.
     Model: `model_name` or config.WHISPER_MODEL (base = High Accuracy
-    default, tiny = Ultra-Fast)."""
+    default, tiny = Ultra-Fast). The model object is loaded once and
+    reused across calls [audit 6.7b]."""
     try:
-        from faster_whisper import WhisperModel
         src = url_or_file
         tmp = None
         if url_or_file.startswith("http"):
@@ -222,8 +298,7 @@ def transcript_via_whisper(url_or_file: str,
             if not Path(audio).exists():
                 return None
             src = audio
-        model = WhisperModel(model_name or config.WHISPER_MODEL,
-                             device="cpu", compute_type="int8")
+        model = _get_whisper_model(model_name)
         segs = _whisper_segments(model, src)
         return segs or None
     except Exception as e:
@@ -235,7 +310,20 @@ def get_transcript(url_or_file: str,
                    whisper_model: str | None = None) -> dict | None:
     """Full fallback chain. Returns {text, segments, method} or None.
     `whisper_model` selects the local Whisper model size used by the
-    last-resort whisper step (splitter speed/accuracy selector)."""
+    last-resort whisper step (splitter speed/accuracy selector).
+
+    Successful results are cached on disk [audit 6.7b]: a repeat call
+    for the same unchanged file or the same URL (with the same model
+    choice) returns the cached transcript instead of re-running the
+    chain — this is what makes a second "Detect scenes" click fast.
+    """
+    key = _transcript_cache_key(url_or_file, whisper_model)
+    cached = _transcript_cache_read(key)
+    if cached is not None:
+        logger.info("Transcript from cache (%d segments, method %s)",
+                    len(cached["segments"]), cached.get("method"))
+        return dict(cached)
+    result = None
     vid = youtube_id(url_or_file)
     if vid:
         for name, fn in (("transcript-api", lambda: transcript_via_api(vid)),
@@ -243,13 +331,17 @@ def get_transcript(url_or_file: str,
             segs = fn()
             if segs:
                 logger.info("Transcript via %s (%d segments)", name, len(segs))
-                return {"text": _segments_to_text(segs), "segments": segs,
-                        "method": name}
-    segs = transcript_via_whisper(url_or_file, model_name=whisper_model)
-    if segs:
-        return {"text": _segments_to_text(segs), "segments": segs,
-                "method": "whisper"}
-    return None
+                result = {"text": _segments_to_text(segs), "segments": segs,
+                          "method": name}
+                break
+    if result is None:
+        segs = transcript_via_whisper(url_or_file, model_name=whisper_model)
+        if segs:
+            result = {"text": _segments_to_text(segs), "segments": segs,
+                      "method": "whisper"}
+    if result is not None:
+        _transcript_cache_write(key, result)
+    return result
 
 
 def extract_article(url: str) -> str | None:

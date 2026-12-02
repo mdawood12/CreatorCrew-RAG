@@ -72,6 +72,12 @@ class ScriptBeat(BaseModel):
     narration: str
     visual_prompt: str
     on_screen_text: str = ""
+    confidence: Literal["high", "medium", "low"] = Field(
+        default="medium",
+        description="Source-grounding flag (word-coverage heuristic): "
+                    "how much of this beat's wording is traceable to "
+                    "the source text. Low = the beat adds material "
+                    "not worded in the source — check before use.")
 
 
 class TransformResult(BaseModel):
@@ -83,6 +89,10 @@ class TransformResult(BaseModel):
     needs_review: bool = False
     beats: list[ScriptBeat] = []
     cta: str = ""
+    sources: list[str] = Field(
+        default_factory=list,
+        description="What the result was built from: the source link "
+                    "plus every knowledge-base source consulted")
 
 
 class TemplateCharacter(BaseModel):

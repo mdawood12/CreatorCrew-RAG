@@ -212,8 +212,96 @@ def _parse_pack_beats(raw_beats) -> list[dict]:
     return beats
 
 
+def _lock_beats_to_duration(beats: list[dict],
+                              duration: int) -> list[dict]:
+    """Duration lock: rescale beat timings so the pack tiles
+    [0, duration] EXACTLY — the beats always add up to the locked
+    target format's length (premium prompt §10: timeline within 5%
+    of target; the lock makes it exact, deterministically, whatever
+    timings the model returned). Starts are rebuilt cumulatively and
+    rounding drift is absorbed by the last beat."""
+    if not beats:
+        return beats
+    total = sum(b["duration_sec"] for b in beats)
+    if total <= 0:
+        raw = [duration / len(beats)] * len(beats)
+    else:
+        factor = duration / total
+        raw = [b["duration_sec"] * factor for b in beats]
+    rounded = [round(d, 1) for d in raw]
+    rounded[-1] = round(duration - sum(rounded[:-1]), 1)
+    if rounded[-1] <= 0:  # pathological split — fall back to even beats
+        base = round(duration / len(beats), 1)
+        rounded = [base] * len(beats)
+        rounded[-1] = round(duration - base * (len(beats) - 1), 1)
+    start = 0.0
+    for beat, dur in zip(beats, rounded):
+        beat["start_sec"] = round(start, 1)
+        beat["duration_sec"] = dur
+        start += dur
+    return beats
+
+
+def generate_hook_options(template: MasterPromptTemplate,
+                          topic: str) -> list[dict]:
+    """Three scored hook/angle options for ONE topic under a LOCKED
+    template — the creator picks the opening before the full pack is
+    generated. Each option is {hook, angle, score}: the hook line, the
+    angle it takes, and its premium-standard hook score (0–100,
+    publishable at 60+). Sorted best first."""
+    topic = (topic or "").strip()
+    if not topic:
+        raise ValueError("Topic cannot be empty.")
+    prompt = (
+        f"{load_premium_prompt()}\n\n"
+        "---\n"
+        f"TASK — create exactly THREE different hook options for ONE "
+        f"topic, under the LOCKED master prompt template "
+        f"\"{template.name}\".\n\n"
+        "LOCKED TEMPLATE VALUES (the law — never change them):\n"
+        f"Hook style: {template.hook_style}\n"
+        f"Target format: {template.target_format}\n"
+        f"Language: {template.language}\n"
+        f"Tone: {template.tone}\n\n"
+        f"TOPIC: {topic}\n\n"
+        "Each option must take a genuinely DIFFERENT angle (for "
+        "example: a bold claim, a curiosity gap, a story opening) "
+        "while obeying the locked hook style. Score every hook "
+        "honestly with the Section 5 hook system (0–100). Write the "
+        "hook lines in the template's language and tone.\n\n"
+        "Return ONLY valid JSON with key: hook_options (list of "
+        "exactly 3 objects, each with hook (string — the opening "
+        "line), angle (string — the angle in a few words), score "
+        "(number 0–100)).")
+    data = _call_json(prompt)
+    options: list[dict] = []
+    raw = data.get("hook_options")
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            hook = _text(entry.get("hook"))
+            if not hook:
+                continue
+            try:
+                score = float(entry.get("score") or 0)
+            except (TypeError, ValueError):
+                score = 0.0
+            options.append({
+                "hook": hook,
+                "angle": _text(entry.get("angle")),
+                "score": int(max(0, min(100, round(score))))})
+    if not options:
+        raise RuntimeError("Generator: the model returned no usable "
+                           "hook options. Try again.")
+    options.sort(key=lambda o: o["score"], reverse=True)
+    return options[:3]
+
+
 def generate_topic_pack(template: MasterPromptTemplate,
-                        topic: str) -> dict:
+                        topic: str,
+                        hook: str | None = None,
+                        hook_options: list | None = None) -> dict:
     """Generate one topic's full production pack from a LOCKED template.
 
     Only the topic is new. Every locked value — characters with their
@@ -221,12 +309,24 @@ def generate_topic_pack(template: MasterPromptTemplate,
     count, hook style, CTA, language, tone, caption style, hashtags —
     is rendered into the prompt verbatim, with a hard rule that the
     model must never invent characters or change locked settings.
+
+    `hook` is a creator-chosen opening line (from
+    generate_hook_options): when given, it is locked into the prompt
+    as the pack's exact opening. `hook_options` is carried into the
+    pack so the choices stay visible in the saved result. Whatever
+    timings the model returns, the beats are then duration-locked:
+    rescaled so they total the target format's length exactly.
     """
     topic = (topic or "").strip()
     if not topic:
         raise ValueError("Topic cannot be empty.")
     duration = FORMAT_SECONDS.get(template.target_format, 60)
     beat_count = _beat_count(template.beat_count, duration)
+    chosen_hook = _text(hook) if hook else ""
+    hook_block = (
+        f"CHOSEN HOOK (the creator picked this opening — use this "
+        f"EXACT line as the pack's hook and as the first narration "
+        f"line of beat 1): {chosen_hook}\n" if chosen_hook else "")
     if template.characters:
         characters_block = "\n".join(
             f"- {c.name} — {c.description}" for c in template.characters)
@@ -252,6 +352,7 @@ def generate_topic_pack(template: MasterPromptTemplate,
         f"Caption style: {template.caption_style}\n"
         f"Hashtags: {template.hashtags}\n\n"
         f"TOPIC (the only new thing): {topic}\n\n"
+        f"{hook_block}"
         "HARD RULE: use ONLY the locked characters and the locked "
         "visual style above. NEVER invent a new character, NEVER "
         "change the characters' looks, the style, the format or any "
@@ -277,16 +378,14 @@ def generate_topic_pack(template: MasterPromptTemplate,
     if not beats:
         raise RuntimeError("Generator: the model returned no usable "
                            "beats — nothing was saved. Try again.")
-    try:
-        total = float(data.get("total_duration_sec") or 0.0)
-    except (TypeError, ValueError):
-        total = 0.0
-    if total <= 0:
-        total = round(max(b["start_sec"] + b["duration_sec"]
-                          for b in beats), 1)
+    # Duration lock: the beats must total the target format's length
+    # exactly, whatever timings the model returned.
+    beats = _lock_beats_to_duration(beats, duration)
+    total = float(duration)
     pack = {
         "title": _text(data.get("title")) or topic,
-        "hook": _text(data.get("hook")),
+        "hook": chosen_hook or _text(data.get("hook")),
+        "hook_options": hook_options or [],
         "beats": beats,
         "cta": _text(data.get("cta")) or template.cta,
         "caption": _text(data.get("caption")),
@@ -321,6 +420,13 @@ def format_production_pack(template: MasterPromptTemplate, topic: str,
     ]
     if pack.get("hook"):
         lines += ["", f"**Hook:** {pack['hook']}"]
+    if pack.get("hook_options"):
+        lines += ["", "## Hook options"]
+        for opt in pack["hook_options"]:
+            mark = " ← chosen" if opt.get("hook") == pack.get("hook") else ""
+            angle = f" — {opt['angle']}" if opt.get("angle") else ""
+            lines.append(f"- **{opt.get('hook', '')}**{angle} "
+                         f"(score {opt.get('score', 0)}/100){mark}")
     lines += ["", "## Beats"]
     for i, beat in enumerate(beats, start=1):
         start = float(beat.get("start_sec") or 0)
